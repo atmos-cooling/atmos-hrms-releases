@@ -2,10 +2,14 @@ name: Atmos HRMS — Smart Punch Reminders (FCM)
 
 on:
   schedule:
-    # 10:05 AM IST (04:35 UTC), Monday–Saturday -> Punch-In Reminder
-    - cron: '35 4 * * 1-6'
-    # 7:05 PM IST (13:35 UTC), Monday–Saturday -> Punch-Out Reminder
-    - cron: '35 13 * * 1-6'
+    # Morning Punch-In — Smart 3-Wave (Mon–Sat, IST -> UTC)
+    - cron: '35 4 * * 1-6'   # Wave 1: 10:05 AM IST (04:35 UTC)
+    - cron: '50 4 * * 1-6'   # Wave 2: 10:20 AM IST (04:50 UTC)
+    - cron: '15 5 * * 1-6'   # Wave 3: 10:45 AM IST (05:15 UTC)
+    # Evening Punch-Out — Smart 3-Wave (Mon–Sat, IST -> UTC)
+    - cron: '35 13 * * 1-6'  # Wave 1: 7:05 PM IST (13:35 UTC)
+    - cron: '55 13 * * 1-6'  # Wave 2: 7:25 PM IST (13:55 UTC)
+    - cron: '25 14 * * 1-6'  # Wave 3: 7:55 PM IST (14:25 UTC)
   workflow_dispatch:
     inputs:
       mode:
@@ -17,6 +21,7 @@ on:
           - auto
           - in
           - out
+          - test
 
 jobs:
   send-reminders:
