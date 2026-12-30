@@ -1,6 +1,7 @@
 /**
- * Atmos HRMS — Daily Punch-In / Punch-Out FCM Reminder Script
- * Runs on GitHub Actions (Node 22, ₹0 cost) via Firebase Spark FCM HTTP v1.
+ * Atmos HRMS — Smart 3-Wave Punch-In / Punch-Out FCM Reminder Script
+ * Runs on GitHub Actions (Node 22, ₹0 lifetime cost) via Firebase Spark FCM HTTP v1.
+ * Uses date-filtered Firestore runQuery (single-field indexes — no composite index needed).
  */
 
 import crypto from 'node:crypto';
@@ -13,6 +14,7 @@ if (!saRaw) {
 
 const sa = JSON.parse(saRaw);
 const PROJECT_ID = sa.project_id;
+const FS_BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
 
 function base64Url(input) {
   return Buffer.from(input)
@@ -80,8 +82,9 @@ async function fetchCollection(accessToken, collectionName) {
     const qs = pageToken
       ? `?pageSize=300&pageToken=${encodeURIComponent(pageToken)}`
       : '?pageSize=300';
-    const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/${collectionName}${qs}`;
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const res = await fetch(`${FS_BASE}/${collectionName}${qs}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
     if (!res.ok) throw new Error(`Firestore read failed for ${collectionName}: ${res.status}`);
     const data = await res.json();
     for (const d of data.documents || []) docs.push(parseFsDoc(d));
@@ -89,6 +92,37 @@ async function fetchCollection(accessToken, collectionName) {
     pageToken = data.nextPageToken;
   }
   return docs;
+}
+
+/**
+ * Runs a single-field Firestore structuredQuery to avoid full collection scans.
+ */
+async function runFieldQuery(accessToken, collectionId, fieldPath, op, stringValue) {
+  const res = await fetch(`${FS_BASE}:runQuery`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath },
+            op,
+            value: { stringValue },
+          },
+        },
+      },
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Firestore runQuery failed for ${collectionId}: ${res.status} ${errText.slice(0, 160)}`);
+  }
+  const rows = await res.json();
+  return rows.filter((r) => r.document).map((r) => parseFsDoc(r.document));
 }
 
 async function sendFcm(accessToken, token, title, body, label) {
@@ -108,7 +142,7 @@ async function sendFcm(accessToken, token, title, body, label) {
         },
         android: {
           priority: 'HIGH',
-          ttl: '3600s',
+          ttl: '1800s',
           notification: {
             channel_id: 'atmos_punch_reminders',
             default_sound: true,
@@ -136,19 +170,77 @@ function getIstNow() {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
+    minute: '2-digit',
     hour12: false,
     weekday: 'short',
   });
   const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+  const istHour = Number(parts.hour) % 24;
+  const istMinute = Number(parts.minute);
   return {
     todayIso: `${parts.year}-${parts.month}-${parts.day}`,
-    istHour: Number(parts.hour) % 24,
+    istHour,
+    istMinute,
+    istTotalMins: istHour * 60 + istMinute,
     weekday: parts.weekday,
   };
 }
 
+function buildWaveMessage(mode, firstName, istTotalMins) {
+  if (mode === 'test') {
+    return {
+      waveLabel: 'TEST',
+      title: 'Test Punch Reminder — Atmos HRMS',
+      body: `Hi ${firstName}, your closed-app Smart 3-Wave punch reminder channel is working!`,
+    };
+  }
+
+  if (mode === 'in') {
+    if (istTotalMins < 10 * 60 + 15) {
+      return {
+        waveLabel: 'IN-W1',
+        title: 'Punch-In Reminder — Atmos HRMS',
+        body: `Good morning ${firstName}, you haven't punched IN yet today. Tap here to punch in.`,
+      };
+    }
+    if (istTotalMins < 10 * 60 + 38) {
+      return {
+        waveLabel: 'IN-W2',
+        title: '2nd Reminder: Punch In — Atmos HRMS',
+        body: `Hi ${firstName}, your morning IN punch is still missing. Please punch in now to avoid late marking.`,
+      };
+    }
+    return {
+      waveLabel: 'IN-W3',
+      title: 'Final Morning Punch-In Reminder',
+      body: `Hi ${firstName}, this is your final morning reminder. Tap to punch IN now or apply for leave if absent.`,
+    };
+  }
+
+  // Evening Punch-Out waves
+  if (istTotalMins < 19 * 60 + 18) {
+    return {
+      waveLabel: 'OUT-W1',
+      title: 'Punch-Out Reminder — Atmos HRMS',
+      body: `Hi ${firstName}, you are still checked IN for today. Tap here to punch OUT before leaving.`,
+    };
+  }
+  if (istTotalMins < 19 * 60 + 45) {
+    return {
+      waveLabel: 'OUT-W2',
+      title: '2nd Reminder: Punch Out — Atmos HRMS',
+      body: `Hi ${firstName}, don't forget to punch OUT so your full day attendance is recorded cleanly.`,
+    };
+  }
+  return {
+    waveLabel: 'OUT-W3',
+    title: 'Final Punch-Out Reminder — Atmos HRMS',
+    body: `Hi ${firstName}, your OUT punch for today is still pending. Tap now to complete your checkout.`,
+  };
+}
+
 async function main() {
-  const { todayIso, istHour, weekday } = getIstNow();
+  const { todayIso, istHour, istMinute, istTotalMins, weekday } = getIstNow();
   const requestedMode = (process.env.REMINDER_MODE || 'auto').toLowerCase();
   const mode =
     requestedMode === 'in' || requestedMode === 'out' || requestedMode === 'test'
@@ -157,29 +249,38 @@ async function main() {
         ? 'in'
         : 'out';
 
+  const padMin = String(istMinute).padStart(2, '0');
   console.log(
-    `[Atmos Reminders] Date (IST): ${todayIso} (${weekday}, ${istHour}:xx) | Mode: ${mode.toUpperCase()}`
+    `[Atmos Reminders] Date (IST): ${todayIso} (${weekday}, ${istHour}:${padMin}) | Mode: ${mode.toUpperCase()}`
   );
 
   if (weekday === 'Sun' && requestedMode === 'auto') {
-    console.log('[Atmos Reminders] Sunday weekly off — skipping.');
+    console.log('[Atmos Reminders] Sunday weekly off — skipping (0 Firestore reads).');
     return;
   }
 
   const accessToken = await getAccessToken();
 
-  const [holidays, tokens, employees, leaves, attendance] = await Promise.all([
-    fetchCollection(accessToken, 'holidays'),
+  // Check holiday first so company holidays exit after ~1 Firestore read
+  if (requestedMode === 'auto') {
+    const todayHolidays = await runFieldQuery(accessToken, 'holidays', 'date', 'EQUAL', todayIso);
+    if (todayHolidays.length > 0) {
+      console.log(`[Atmos Reminders] ${todayIso} is a company holiday — skipping.`);
+      return;
+    }
+  }
+
+  // Date-filtered queries for attendance & leaves keep daily reads ~4% of Spark free limit forever
+  const [tokens, employees, activeLeaves, todayAttendance] = await Promise.all([
     fetchCollection(accessToken, 'fcmTokens'),
     fetchCollection(accessToken, 'employees'),
-    fetchCollection(accessToken, 'leaves'),
-    fetchCollection(accessToken, 'attendance'),
+    runFieldQuery(accessToken, 'leaves', 'endDate', 'GREATER_THAN_OR_EQUAL', todayIso),
+    runFieldQuery(accessToken, 'attendance', 'date', 'EQUAL', todayIso),
   ]);
 
-  if (holidays.some((h) => String(h.date || '').trim() === todayIso) && requestedMode === 'auto') {
-    console.log(`[Atmos Reminders] ${todayIso} is a company holiday — skipping.`);
-    return;
-  }
+  console.log(
+    `[Atmos Reminders] Filtered reads -> tokens: ${tokens.length}, employees: ${employees.length}, activeLeaves: ${activeLeaves.length}, todayAttendance: ${todayAttendance.length}`
+  );
 
   // Index active employees by authUid, employeeCode, and email
   const activeEmpByUid = new Map();
@@ -195,7 +296,7 @@ async function main() {
   // Approved leaves covering today
   const onLeaveCodes = new Set();
   const onLeaveUids = new Set();
-  for (const lv of leaves) {
+  for (const lv of activeLeaves) {
     if (String(lv.status || '').toLowerCase() !== 'approved') continue;
     if (lv.startDate <= todayIso && todayIso <= lv.endDate) {
       if (lv.employeeCode) onLeaveCodes.add(String(lv.employeeCode).trim().toUpperCase());
@@ -208,8 +309,7 @@ async function main() {
   const punchedInUids = new Set();
   const punchedOutCodes = new Set();
   const punchedOutUids = new Set();
-  for (const r of attendance) {
-    if (String(r.date || '').trim() !== todayIso) continue;
+  for (const r of todayAttendance) {
     const code = String(r.employeeCode || '').trim().toUpperCase();
     const pType = String(r.type || '').trim().toLowerCase();
     if (pType === 'in') {
@@ -259,25 +359,15 @@ async function main() {
 
     const hasIn = punchedInUids.has(uid) || (code && punchedInCodes.has(code));
     const hasOut = punchedOutUids.has(uid) || (code && punchedOutCodes.has(code));
-    const firstName = String(emp?.fullName || t.employeeName || 'Team Member').split(' ')[0];
 
-    let title = '';
-    let body = '';
-
-    if (mode === 'test') {
-      title = 'Test Punch Reminder — Atmos HRMS';
-      body = `Hi ${firstName}, your closed-app punch reminder channel is working properly!`;
-    } else if (mode === 'in') {
-      if (hasIn) {
-        console.log(`  [Skip] ${label}: already punched IN today`);
-        skipped++;
-        continue;
-      }
-      title = 'Punch-In Reminder — Atmos HRMS';
-      body = `Good morning ${firstName}, you haven't punched IN yet today. Tap here to punch in now.`;
-    } else {
+    if (mode === 'in' && hasIn) {
+      console.log(`  [Skip] ${label}: already punched IN today`);
+      skipped++;
+      continue;
+    }
+    if (mode === 'out') {
       if (!hasIn) {
-        console.log(`  [Skip] ${label}: no IN punch today (skipping OUT reminder)`);
+        console.log(`  [Skip] ${label}: no IN punch today`);
         skipped++;
         continue;
       }
@@ -286,13 +376,14 @@ async function main() {
         skipped++;
         continue;
       }
-      title = 'Punch-Out Reminder — Atmos HRMS';
-      body = `Hi ${firstName}, you are still checked IN for today. Tap here to punch OUT before leaving.`;
     }
+
+    const firstName = String(emp?.fullName || t.employeeName || 'Team Member').split(' ')[0];
+    const { waveLabel, title, body } = buildWaveMessage(mode, firstName, istTotalMins);
 
     const ok = await sendFcm(accessToken, t.token, title, body, label);
     if (ok) {
-      console.log(`  [Sent] ${label} (${mode.toUpperCase()})`);
+      console.log(`  [Sent] ${label} (${waveLabel})`);
       sent++;
     } else {
       failed++;
