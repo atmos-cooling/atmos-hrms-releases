@@ -1,5 +1,6 @@
 /**
  * Atmos HRMS — Smart 3-Wave Punch-In / Punch-Out FCM Reminder Script
+ * Supports both Android APK and iOS Safari PWA (lock-screen high-urgency Web Push).
  * Runs on GitHub Actions (Node 22, ₹0 lifetime cost) via Firebase Spark FCM HTTP v1.
  * Uses date-filtered Firestore runQuery (single-field indexes — no composite index needed).
  */
@@ -15,6 +16,7 @@ if (!saRaw) {
 const sa = JSON.parse(saRaw);
 const PROJECT_ID = sa.project_id;
 const FS_BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
+const WEB_APP_URL = 'https://atmos-hrms.web.app';
 
 function base64Url(input) {
   return Buffer.from(input)
@@ -119,7 +121,9 @@ async function runFieldQuery(accessToken, collectionId, fieldPath, op, stringVal
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`Firestore runQuery failed for ${collectionId}: ${res.status} ${errText.slice(0, 160)}`);
+    throw new Error(
+      `Firestore runQuery failed for ${collectionId}: ${res.status} ${errText.slice(0, 160)}`
+    );
   }
   const rows = await res.json();
   return rows.filter((r) => r.document).map((r) => parseFsDoc(r.document));
@@ -137,6 +141,8 @@ async function sendFcm(accessToken, token, title, body, label) {
         token,
         notification: { title, body },
         data: {
+          title,
+          body,
           targetTab: 'punch',
           channelId: 'atmos_punch_reminders',
         },
@@ -149,6 +155,21 @@ async function sendFcm(accessToken, token, title, body, label) {
             default_vibrate_timings: true,
             notification_priority: 'PRIORITY_MAX',
             visibility: 'PUBLIC',
+          },
+        },
+        webpush: {
+          headers: {
+            Urgency: 'high',
+            TTL: '1800',
+          },
+          notification: {
+            title,
+            body,
+            icon: '/Atmos_Logo.png',
+            badge: '/Atmos_Logo.png',
+          },
+          fcm_options: {
+            link: `${WEB_APP_URL}/?tab=punch`,
           },
         },
       },
@@ -330,13 +351,19 @@ async function main() {
     const uid = t.uid || t.id;
     const email = String(t.email || '').trim().toLowerCase();
     const tokenCode = String(t.employeeCode || '').trim().toUpperCase();
+    const emailDerivedCode = email.endsWith('@emp.atmos-hrms.local')
+      ? email.split('@')[0].replace(/\.v\d+$/i, '').toUpperCase()
+      : '';
+    const lookupCode = tokenCode || emailDerivedCode;
+
     const emp =
       activeEmpByUid.get(uid) ||
-      (tokenCode ? activeEmpByCode.get(tokenCode) : null) ||
+      (lookupCode ? activeEmpByCode.get(lookupCode) : null) ||
       (email ? activeEmpByEmail.get(email) : null);
 
-    const code = tokenCode || String(emp?.employeeCode || '').trim().toUpperCase();
-    const label = code || `uid:${uid.slice(0, 8)}`;
+    const code = lookupCode || String(emp?.employeeCode || '').trim().toUpperCase();
+    const platform = String(t.platform || 'android');
+    const label = `${code || `uid:${uid.slice(0, 8)}`} [${platform}]`;
 
     const isExplicitlyInactive = employees.some(
       (e) =>
