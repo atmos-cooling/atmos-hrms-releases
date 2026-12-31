@@ -263,14 +263,27 @@ function buildWaveMessage(mode, firstName, istTotalMins) {
 async function main() {
   const { todayIso, istHour, istMinute, istTotalMins, weekday } = getIstNow();
   const requestedMode = (process.env.REMINDER_MODE || 'auto').toLowerCase();
-  const mode =
-    requestedMode === 'in' || requestedMode === 'out' || requestedMode === 'test'
-      ? requestedMode
-      : istHour < 15
-        ? 'in'
-        : 'out';
-
   const padMin = String(istMinute).padStart(2, '0');
+
+  let mode;
+  if (requestedMode === 'in' || requestedMode === 'out' || requestedMode === 'test') {
+    mode = requestedMode;
+  } else {
+    // Strict IST windows for scheduled auto runs (prevents delayed GitHub crons from firing at night)
+    const inMorningWindow = istTotalMins >= 9 * 60 + 30 && istTotalMins <= 12 * 60;       // 09:30 - 12:00 IST
+    const inEveningWindow = istTotalMins >= 18 * 60 + 45 && istTotalMins <= 21 * 60 + 15; // 18:45 - 21:15 IST
+    if (inMorningWindow) {
+      mode = 'in';
+    } else if (inEveningWindow) {
+      mode = 'out';
+    } else {
+      console.log(
+        `[Atmos Reminders] Date (IST): ${todayIso} (${weekday}, ${istHour}:${padMin}) | Outside active IST windows (09:30-12:00 / 18:45-21:15) -- skipping (0 Firestore reads).`
+      );
+      return;
+    }
+  }
+
   console.log(
     `[Atmos Reminders] Date (IST): ${todayIso} (${weekday}, ${istHour}:${padMin}) | Mode: ${mode.toUpperCase()}`
   );
